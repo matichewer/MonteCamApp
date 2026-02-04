@@ -20,7 +20,9 @@ import android.widget.FrameLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.google.android.exoplayer2.C
 import com.google.android.exoplayer2.MediaItem
 import com.google.android.exoplayer2.Player
 import com.google.android.exoplayer2.SimpleExoPlayer
@@ -29,6 +31,7 @@ import com.google.android.exoplayer2.source.hls.HlsMediaSource
 import com.google.android.exoplayer2.ui.PlayerView
 import com.google.android.exoplayer2.upstream.DefaultHttpDataSource
 import com.google.android.exoplayer2.util.MimeTypes
+import com.google.android.exoplayer2.video.VideoSize
 import kotlinx.coroutines.*
 import okhttp3.OkHttpClient
 import org.json.JSONObject
@@ -36,6 +39,8 @@ import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.util.VLCVideoLayout
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
@@ -57,8 +62,11 @@ class MainActivity : ComponentActivity() {
     private var tvCameraId: TextView? = null
     private var tvCameraName: TextView? = null
     private var nameHideJob: Job? = null
+    private var tvDateTime: TextView? = null
+    private var dateTimeJob: Job? = null
 
-    private var btnOtra: Button? = null
+    private var btnNext: Button? = null
+    private var btnPrev: Button? = null
     private var gestureOverlay: FrameLayout? = null
 
     // ----------  Watchdogs ----------
@@ -103,8 +111,6 @@ class MainActivity : ComponentActivity() {
                 val focusX = detector.focusX
                 val focusY = detector.focusY
 
-                // This formula calculates the translation adjustment needed to keep the
-                // point under the user's fingers (the focus point) stationary.
                 val scaleRatio = currentScale / previousScale
                 translationX = (translationX - focusX) * scaleRatio + focusX
                 translationY = (translationY - focusY) * scaleRatio + focusY
@@ -134,6 +140,33 @@ class MainActivity : ComponentActivity() {
         })
     }
 
+    private val vlcEventListener = MediaPlayer.EventListener { event ->
+        if (event.type == MediaPlayer.Event.Vout) {
+            val player = if (montePlayer?.isPlaying == true) montePlayer else vlcPlayer
+            val media = player?.media ?: return@EventListener
+
+            for (i in 0 until media.trackCount) {
+                val track = media.getTrack(i) ?: continue
+                if (track.type == 1) { // 1 = Video
+                    try {
+                        val videoField = track.javaClass.getField("video")
+                        val videoTrackObj = videoField.get(track)
+                        if (videoTrackObj != null) {
+                            val wField = videoTrackObj.javaClass.getField("width")
+                            val hField = videoTrackObj.javaClass.getField("height")
+                            val w = wField.get(videoTrackObj) as Int
+                            val h = hField.get(videoTrackObj) as Int
+                            updateOverlayPositions(w, h)
+                            break
+                        }
+                    } catch (e: Exception) {
+                        Log.e("UnifiedPlayer", "Error accediendo a dimensiones VLC", e)
+                    }
+                }
+            }
+        }
+    }
+
 
     // -------------------------------------------------------------------------
     //  ACTIVITY LIFECYCLE
@@ -156,6 +189,7 @@ class MainActivity : ComponentActivity() {
 
         tvCameraId = findViewById(R.id.tvCameraId)
         tvCameraName = findViewById(R.id.tvCameraName)
+        tvDateTime = findViewById(R.id.tvDateTime)
 
         playerView = PlayerView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -170,12 +204,15 @@ class MainActivity : ComponentActivity() {
         }
         rootContainer?.addView(playerView)
 
-        addOtraButton()
+        setupNavigationButtons()
         addGestureOverlay()
+        startDateTimeUpdater()
 
         try {
             libVlc = LibVLC(this, arrayListOf("-vv"))
-            vlcPlayer = MediaPlayer(libVlc)
+            vlcPlayer = MediaPlayer(libVlc).apply {
+                setEventListener(vlcEventListener)
+            }
         } catch (t: Throwable) {
             Log.e("UnifiedPlayer", "LibVLC init failed: ${t.message}", t)
         }
@@ -184,6 +221,9 @@ class MainActivity : ComponentActivity() {
             .setUseLazyPreparation(false)
             .build()
         playerView?.player = exoPlayer
+
+        // Nos aseguramos de que las etiquetas estén al frente después de que todo se haya cargado
+        bringLabelsToFront()
 
         lifecycleScope.launch {
             fetchStreams()
@@ -198,38 +238,42 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun bringLabelsToFront() {
+        tvCameraId?.bringToFront()
+        tvDateTime?.bringToFront()
+        btnPrev?.bringToFront()
+        btnNext?.bringToFront()
+    }
+
     // -------------------------------------------------------------------------
     //  UI & Gestos
     // -------------------------------------------------------------------------
-    private fun addOtraButton() {
-        btnOtra = Button(this).apply {
-            text = "Otra"
-            setOnClickListener {
-                if (cameras.isEmpty()) {
-                    currentIndex = (currentIndex + 1) % 2
-                    val fallback = if (currentIndex == 0) monteUrl else castrUrl
-                    val id = if (currentIndex == 0) "monte_01" else "castr_01"
-                    val name = if (currentIndex == 0) "Montevision fallback" else "Castr fallback"
-                    updateCameraLabels(id, name)
-                    switchTo(fallback)
-                } else {
-                    currentIndex = (currentIndex + 1) % cameras.size
-                    val cam = cameras[currentIndex]
-                    updateCameraLabels(cam.id, cam.name)
-                    switchTo(cam.url)
-                }
-            }
-        }
+    private fun setupNavigationButtons() {
+        val buttonSize = (48 * resources.displayMetrics.density).toInt() // 48dp
 
-        val lp = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply {
+        btnPrev = Button(this).apply {
+            text = "<"
+            background = ContextCompat.getDrawable(this@MainActivity, R.drawable.button_background_circle)
+            setOnClickListener { navigateTo(-1) }
+        }
+        val lpPrev = FrameLayout.LayoutParams(buttonSize, buttonSize).apply {
+            gravity = Gravity.TOP or Gravity.START
+            topMargin = 24
+            marginStart = 24
+        }
+        rootContainer?.addView(btnPrev, lpPrev)
+
+        btnNext = Button(this).apply {
+            text = ">"
+            background = ContextCompat.getDrawable(this@MainActivity, R.drawable.button_background_circle)
+            setOnClickListener { navigateTo(1) }
+        }
+        val lpNext = FrameLayout.LayoutParams(buttonSize, buttonSize).apply {
             gravity = Gravity.TOP or Gravity.END
             topMargin = 24
-            rightMargin = 24
+            marginEnd = 24
         }
-        rootContainer?.addView(btnOtra, lp)
+        rootContainer?.addView(btnNext, lpNext)
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -248,7 +292,7 @@ class MainActivity : ComponentActivity() {
         }
 
         rootContainer?.addView(gestureOverlay)
-        btnOtra?.bringToFront()
+        bringLabelsToFront()
     }
 
     private fun applyTransformations() {
@@ -257,11 +301,9 @@ class MainActivity : ComponentActivity() {
             val viewWidth = it.width
             val viewHeight = it.height
 
-            // Pan limits for a (0,0) pivot
             val maxTranslationX = viewWidth * currentScale - viewWidth
             val maxTranslationY = viewHeight * currentScale - viewHeight
 
-            // Translation should always be <= 0
             translationX = translationX.coerceIn(-maxTranslationX, 0f)
             translationY = translationY.coerceIn(-maxTranslationY, 0f)
 
@@ -323,6 +365,25 @@ class MainActivity : ComponentActivity() {
     // -------------------------------------------------------------------------
     //  Cambio de cámara y Player
     // -------------------------------------------------------------------------
+    private fun navigateTo(offset: Int) {
+        val total = if (cameras.isEmpty()) 2 else cameras.size
+        if (total == 0) return
+
+        currentIndex = (currentIndex + offset + total) % total
+
+        val cam: Camera = if (cameras.isEmpty()) {
+            val isMonte = currentIndex == 0
+            val url = if (isMonte) monteUrl else castrUrl
+            val id = if (isMonte) "monte_01" else "castr_01"
+            val name = if (isMonte) "Montevision fallback" else "Castr fallback"
+            Camera(id, name, url)
+        } else {
+            cameras[currentIndex]
+        }
+        updateCameraLabels(cam.id, cam.name)
+        switchTo(cam.url)
+    }
+
     private fun switchTo(url: String) {
         if (currentUrl == url) return
         currentUrl = url
@@ -342,6 +403,7 @@ class MainActivity : ComponentActivity() {
         translationX = 0f
         translationY = 0f
         applyTransformations()
+        updateOverlayPositions(0, 0) // Reset positions
     }
 
     // -------------------------------------------------------------------------
@@ -384,6 +446,10 @@ class MainActivity : ComponentActivity() {
                             Log.e("UnifiedPlayer", "Exo error: ${error.message}", error)
                             fallbackToVLC(url, headers)
                         }
+
+                        override fun onVideoSizeChanged(videoSize: VideoSize) {
+                            updateOverlayPositions(videoSize.width, videoSize.height)
+                        }
                     }
                     exoListener = listener
                     player.addListener(listener)
@@ -392,6 +458,7 @@ class MainActivity : ComponentActivity() {
                 Log.w("UnifiedPlayer", "Exo prepare failed: ${t.message}", t)
                 fallbackToVLC(url, headers)
             }
+            bringLabelsToFront()
         }
     }
 
@@ -430,6 +497,7 @@ class MainActivity : ComponentActivity() {
         } catch (t: Throwable) {
             Log.e("UnifiedPlayer", "VLC fallback failed: ${t.message}", t)
         }
+        bringLabelsToFront()
     }
 
     private fun playMontevisionWithVlc(url: String) {
@@ -441,7 +509,11 @@ class MainActivity : ComponentActivity() {
             try {
                 if (montePlayer == null || monteLibVlc == null) {
                     monteLibVlc = LibVLC(this@MainActivity, arrayListOf("-vv"))
-                    montePlayer = MediaPlayer(monteLibVlc)
+                    montePlayer = MediaPlayer(monteLibVlc).apply {
+                        setEventListener(vlcEventListener)
+                    }
+                } else {
+                    montePlayer?.setEventListener(vlcEventListener)
                 }
 
                 vlcLayout?.let { montePlayer?.attachViews(it, null, false, false) }
@@ -453,6 +525,7 @@ class MainActivity : ComponentActivity() {
                 Log.e("UnifiedPlayer", "Error Monte VLC: ${t.message}", t)
                 fallbackToVLC(url, createHeadersForUrl(url))
             }
+            bringLabelsToFront()
         }
     }
 
@@ -527,6 +600,43 @@ class MainActivity : ComponentActivity() {
     // -------------------------------------------------------------------------
     //  UI: etiquetas y modo inmersivo
     // -------------------------------------------------------------------------
+    @SuppressLint("SimpleDateFormat")
+    private fun startDateTimeUpdater() {
+        dateTimeJob?.cancel()
+        dateTimeJob = lifecycleScope.launch {
+            while (isActive) {
+                val dateFormat = SimpleDateFormat("dd/MM/yyyy")
+                val timeFormat = SimpleDateFormat("HH:mm")
+                val currentDateTime = Date()
+                val formattedText = "${timeFormat.format(currentDateTime)}\n${dateFormat.format(currentDateTime)}"
+
+                withContext(Dispatchers.Main) {
+                    tvDateTime?.text = formattedText
+                }
+                delay(1000) // Update every second
+            }
+        }
+    }
+
+    private fun updateOverlayPositions(videoWidth: Int, videoHeight: Int) {
+        val container = rootContainer ?: return
+        container.post {
+            val padding = (12 * resources.displayMetrics.density).toInt()
+
+            (tvCameraId?.layoutParams as? FrameLayout.LayoutParams)?.apply {
+                gravity = Gravity.BOTTOM or Gravity.START
+                setMargins(padding, 0, 0, padding)
+            }
+            (tvDateTime?.layoutParams as? FrameLayout.LayoutParams)?.apply {
+                gravity = Gravity.BOTTOM or Gravity.END
+                setMargins(0, 0, padding, padding)
+            }
+            tvCameraId?.requestLayout()
+            tvDateTime?.requestLayout()
+            bringLabelsToFront()
+        }
+    }
+
     private fun updateCameraLabels(id: String?, name: String?) {
         id?.let {
             tvCameraId?.text = it
@@ -547,6 +657,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        dateTimeJob?.cancel()
         exoPlayer?.release()
         vlcPlayer?.release()
         libVlc?.release()
